@@ -94,17 +94,66 @@ class ProbeTrainer:
         Returns:
             Dictionary mapping layer_id -> (u_l, v_l) trained 1D gate vector tensors.
         """
+        import time
+
         self.model.train()
         step_count = 0
         data_iter = iter(dataloader)
 
-        print(f"Starting probe training for {num_probe_steps} steps...")
+        # Inspect model parameters and dtypes
+        total_params = sum(p.numel() for p in self.model.parameters())
+        trainable_params = sum(p.numel() for p in self.model.parameters() if p.requires_grad)
+        req_grad_param_names = [n for n, p in self.model.named_parameters() if p.requires_grad]
+        first_param = next(self.model.parameters(), None)
+        model_dtype = first_param.dtype if first_param is not None else "unknown"
+
+        # Peek first batch to get input dtype
+        peek_batch = next(data_iter)
+        data_iter = iter(dataloader)
+        if isinstance(peek_batch, dict):
+            sample_tensor = peek_batch["input_ids"]
+        else:
+            sample_tensor = peek_batch[0]
+        input_dtype = sample_tensor.dtype
+
+        def count_autograd_nodes(grad_fn):
+            visited = set()
+            queue = [grad_fn]
+            while queue:
+                fn = queue.pop(0)
+                if fn is not None and fn not in visited:
+                    visited.add(fn)
+                    for next_fn, _ in getattr(fn, "next_functions", []):
+                        if next_fn:
+                            queue.append(next_fn)
+            return len(visited)
+
+        print("==================================================", flush=True)
+        print("         PROBE TRAINER DIAGNOSTIC INFO            ", flush=True)
+        print("==================================================", flush=True)
+        print(f"Device: {self.device}", flush=True)
+        print(f"Input Dtype: {input_dtype}", flush=True)
+        print(f"Model Dtype: {model_dtype}", flush=True)
+        print(f"Total Parameters: {total_params:,}", flush=True)
+        print(f"Trainable Parameters: {trainable_params:,}", flush=True)
+        print("==================================================", flush=True)
+
+        print(f"Starting probe training for {num_probe_steps} steps...", flush=True)
+
         while step_count < num_probe_steps:
+            step_count += 1
+            print(f"\n================================", flush=True)
+            print(f"PROBE STEP {step_count}", flush=True)
+            print(f"================================", flush=True)
+
+            t_batch_start = time.time()
             try:
                 batch = next(data_iter)
             except StopIteration:
                 data_iter = iter(dataloader)
                 batch = next(data_iter)
+            t_batch = time.time() - t_batch_start
+            print(f"BATCH LOADED (Fetch time: {t_batch:.4f}s)", flush=True)
 
             # Support dictionary batch (Transformers style) or tuple batch (input_ids, labels)
             if isinstance(batch, dict):
@@ -113,28 +162,55 @@ class ProbeTrainer:
                 attention_mask = batch.get("attention_mask", None)
                 if attention_mask is not None:
                     attention_mask = attention_mask.to(self.device)
-                
+
+                print("BEFORE FORWARD", flush=True)
+                t_fwd_start = time.time()
                 outputs = self.model(input_ids=input_ids, attention_mask=attention_mask, labels=labels)
                 if hasattr(outputs, "loss") and outputs.loss is not None:
                     loss = outputs.loss
                 else:
                     logits = outputs.logits if hasattr(outputs, "logits") else outputs
                     loss = F.cross_entropy(logits.view(-1, logits.size(-1)), labels.view(-1))
+                t_fwd = time.time() - t_fwd_start
+                print("AFTER FORWARD", flush=True)
+                print(f"Forward time: {t_fwd:.4f}s", flush=True)
             else:
                 inputs, targets = batch[0].to(self.device), batch[1].to(self.device)
+                print("BEFORE FORWARD", flush=True)
+                t_fwd_start = time.time()
                 outputs = self.model(inputs)
                 logits = outputs.logits if hasattr(outputs, "logits") else outputs
                 loss = F.cross_entropy(logits.view(-1, logits.size(-1)), targets.view(-1))
+                t_fwd = time.time() - t_fwd_start
+                print("AFTER FORWARD", flush=True)
+                print(f"Forward time: {t_fwd:.4f}s", flush=True)
+
+            dag_node_count = count_autograd_nodes(loss.grad_fn)
+
+            print(f"\nLoss:\n{loss.item():.6f}", flush=True)
+            print(f"\nTrainable parameter count:\n{trainable_params:,}", flush=True)
+            print(f"\nParameters requiring gradients:\n{req_grad_param_names}", flush=True)
+            print(f"\nAutograd graph node count:\n{dag_node_count}", flush=True)
 
             self.optimizer.zero_grad()
+            print("\nBEFORE BACKWARD", flush=True)
+            t_bwd_start = time.time()
             loss.backward()
+            t_bwd = time.time() - t_bwd_start
+            print("AFTER BACKWARD", flush=True)
+            print(f"\nBackward time:\n{t_bwd:.4f} seconds", flush=True)
+
+            print("\nBEFORE OPTIMIZER", flush=True)
+            t_opt_start = time.time()
             self.optimizer.step()
+            t_opt = time.time() - t_opt_start
+            print("AFTER OPTIMIZER", flush=True)
+            print(f"Optimizer time: {t_opt:.4f}s", flush=True)
 
-            step_count += 1
             if step_count % max(1, num_probe_steps // 5) == 0 or step_count == num_probe_steps:
-                print(f"  Probe Step [{step_count}/{num_probe_steps}] - Loss: {loss.item():.4f}")
+                print(f"  Probe Step [{step_count}/{num_probe_steps}] - Loss: {loss.item():.4f}", flush=True)
 
-        print("Probe training complete.")
+        print("Probe training complete.", flush=True)
 
         # Collect trained 1D gate vectors (u_l, v_l) for each gated layer
         gate_matrices: Dict[str, Tuple[torch.Tensor, torch.Tensor]] = {}

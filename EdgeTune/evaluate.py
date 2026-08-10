@@ -119,6 +119,8 @@ def create_model_and_tokenizer(args):
         model = AutoModelForSequenceClassification.from_pretrained(
             args.model_name_or_path, num_labels=2, trust_remote_code=True,
         )
+        if tokenizer.pad_token_id is not None:
+            model.config.pad_token_id = tokenizer.pad_token_id
         return model, tokenizer
     except Exception as e:
         print(f"Warning: Could not load '{args.model_name_or_path}' ({e}). Using MockLLM.")

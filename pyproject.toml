@@ -7,6 +7,7 @@ requires-python = ">=3.11"
 dependencies = [
     "beautifulsoup4>=4.15.0",
     "chromadb>=1.5.9",
+    "datasets>=5.0.1",
     "deepagents>=0.6.12",
     "faiss-cpu>=1.14.3",
     "groq>=0.37.1",

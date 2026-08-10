@@ -1,0 +1,10 @@
+{
+  "layers.0.q_proj": "dedicated",
+  "layers.0.v_proj": "dedicated",
+  "layers.3.q_proj": "shared",
+  "layers.3.v_proj": "shared",
+  "layers.1.q_proj": "shared",
+  "layers.1.v_proj": "shared",
+  "layers.2.q_proj": "none",
+  "layers.2.v_proj": "none"
+}

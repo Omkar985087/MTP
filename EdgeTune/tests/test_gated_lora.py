@@ -1,6 +1,7 @@
 """
 Test for corrected GatedLoRALinear (Section 4.1 probe formulation).
-Verifies diagonal gate vectors modulating shared LoRA, not dense matrices.
+Verifies diagonal gate vectors modulating shared LoRA, not dense matrices,
+and tests BFloat16 compatibility for LLM backbones like Qwen2.5-0.5B.
 """
 
 import math
@@ -119,7 +120,6 @@ def test_importance_computation():
         gated.gate_v.copy_(torch.tensor([1.0, 0.0, 0.0, 0.0]))
 
     I_l = gated.get_importance()
-    # ||[3,4,0,...,0]||_2 = 5.0, ||[1,0,0,0]||_2 = 1.0
     expected = 5.0 + 1.0
     assert math.isclose(I_l, expected, abs_tol=1e-5), f"Expected {expected}, got {I_l}"
     print(f"  [OK] I_l = {I_l} (expected {expected})")
@@ -138,7 +138,6 @@ def test_get_gate_vectors():
     assert v.dim() == 1 and v.shape[0] == r, f"v shape wrong: {v.shape}"
     assert not u.requires_grad, "u must be detached"
     assert not v.requires_grad, "v must be detached"
-    # Verify it's a copy, not a reference
     u[0] = 999.0
     assert gated.gate_u[0].item() != 999.0, "Must be a copy, not a reference"
     print("  [OK] Returns detached 1D copies")
@@ -196,7 +195,6 @@ def test_inject_with_shared_params():
         assert gm.gate_u.shape == (32,), f"{key} gate_u shape wrong"
         assert gm.gate_v.shape == (4,), f"{key} gate_v shape wrong"
 
-    # Verify shared A_s, B_s are the SAME objects across layers
     keys = list(gated_modules.keys())
     A0, B0 = gated_modules[keys[0]].shared_params.get_or_create_adapter(32, 32)
     A1, B1 = gated_modules[keys[2]].shared_params.get_or_create_adapter(32, 32)
@@ -211,7 +209,6 @@ def test_gradient_flow():
     d_in, d_out, r = 8, 16, 4
     base = nn.Linear(d_in, d_out, bias=False)
     shared = SharedLoRAParameters(r=r, lora_alpha=8.0)
-    # B_s must be nonzero for gradients to flow through the gated path
     shared_A, shared_B = shared.get_or_create_adapter(d_in, d_out)
     with torch.no_grad():
         nn.init.normal_(shared_B, std=0.1)
@@ -225,10 +222,43 @@ def test_gradient_flow():
     loss.backward()
 
     assert gated.gate_u.grad is not None, "gate_u must receive gradients"
-    # gate_u starts at 0, but gradient should be nonzero (B_s nonzero)
     assert gated.gate_u.grad.abs().sum() > 0, "gate_u gradient should be nonzero"
     assert base.weight.grad is None or not base.weight.requires_grad, "base weight must be frozen"
     print("  [OK] Gradients flow to gate_u (and gate_v after first step)")
+
+
+def test_bfloat16_forward_and_gradients():
+    """Test 10: Explicit BFloat16 forward pass with FP32 parameters (Qwen2.5 requirement)."""
+    print("Test 10: BFloat16 forward pass & gradient flow...")
+    d_in, d_out, r = 16, 32, 4
+    base = nn.Linear(d_in, d_out, bias=False).to(torch.bfloat16)
+    shared = SharedLoRAParameters(r=r, lora_alpha=8.0)
+    # Ensure shared adapter parameters start in FP32
+    shared_A, shared_B = shared.get_or_create_adapter(d_in, d_out, dtype=torch.float32)
+    with torch.no_grad():
+        nn.init.normal_(shared_B, std=0.1)
+
+    gated = GatedLoRALinear(base, shared)
+    mark_only_gates_as_trainable(nn.Sequential(gated))
+
+    # Input tensor x in BFloat16
+    x = torch.randn(2, 5, d_in, dtype=torch.bfloat16)
+
+    # Forward pass
+    out = gated(x)
+    assert out.dtype == torch.bfloat16, f"Output dtype must be BFloat16, got {out.dtype}"
+    assert out.shape == (2, 5, d_out), f"Output shape mismatch: {out.shape}"
+
+    # Backward pass
+    loss = out.sum()
+    loss.backward()
+
+    # Parameter shapes and gradients check
+    assert gated.gate_u.shape == (d_out,), "gate_u shape unchanged"
+    assert gated.gate_v.shape == (r,), "gate_v shape unchanged"
+    assert gated.gate_u.grad is not None, "gate_u must receive gradients in BF16 execution"
+    assert gated.gate_u.grad.abs().sum() > 0, "gate_u gradient must be non-zero"
+    print("  [OK] BFloat16 forward & gradient flow verified without dtype errors.")
 
 
 if __name__ == "__main__":
@@ -241,6 +271,7 @@ if __name__ == "__main__":
     test_mark_only_gates_trainable()
     test_inject_with_shared_params()
     test_gradient_flow()
+    test_bfloat16_forward_and_gradients()
     print("\n" + "=" * 60)
     print("ALL CORRECTED GATED LORA TESTS PASSED!")
     print("=" * 60)

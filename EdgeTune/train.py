@@ -153,6 +153,8 @@ def run_edgetune_pipeline(args):
                 num_labels=2,
                 trust_remote_code=True,
             )
+            if tokenizer.pad_token_id is not None:
+                model.config.pad_token_id = tokenizer.pad_token_id
         except Exception as e:
             print(f"Warning: Could not load '{args.model_name_or_path}' ({e}). Creating mock LLM.")
             class MockLLM(nn.Module):

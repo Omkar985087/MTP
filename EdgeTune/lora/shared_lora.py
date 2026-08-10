@@ -29,15 +29,21 @@ class SharedLoRAParameters(nn.Module):
         # Storage for shared A and B parameters: key -> (lora_A, lora_B)
         self.shared_adapters: nn.ModuleDict = nn.ModuleDict()
 
-    def get_or_create_adapter(self, in_features: int, out_features: int) -> Tuple[nn.Parameter, nn.Parameter]:
+    def get_or_create_adapter(
+        self,
+        in_features: int,
+        out_features: int,
+        dtype: Optional[torch.dtype] = None,
+        device: Optional[torch.device] = None,
+    ) -> Tuple[nn.Parameter, nn.Parameter]:
         """
         Retrieves or creates shared A and B parameters for a given (in_features, out_features) tuple.
         """
         key = f"adapter_{in_features}_{out_features}"
         if key not in self.shared_adapters:
             container = nn.ParameterDict({
-                "lora_A": nn.Parameter(torch.zeros(self.r, in_features)),
-                "lora_B": nn.Parameter(torch.zeros(out_features, self.r)),
+                "lora_A": nn.Parameter(torch.zeros(self.r, in_features, dtype=dtype or torch.float32, device=device)),
+                "lora_B": nn.Parameter(torch.zeros(out_features, self.r, dtype=dtype or torch.float32, device=device)),
             })
             # Kaiming uniform init for A, zero init for B
             nn.init.kaiming_uniform_(container["lora_A"], a=math.sqrt(5))
@@ -82,8 +88,10 @@ class SharedLoRALinear(nn.Module):
             self.lora_dropout = nn.Identity()
 
         # Link to shared adapter matrices for this shape
+        dtype = getattr(self.base_layer.weight, "dtype", torch.float32)
+        device = getattr(self.base_layer.weight, "device", None)
         self.lora_A, self.lora_B = self.shared_params.get_or_create_adapter(
-            self.in_features, self.out_features
+            self.in_features, self.out_features, dtype=dtype, device=device
         )
         self.merged = False
 
@@ -105,7 +113,7 @@ class SharedLoRALinear(nn.Module):
         """
         if self.r > 0 and not self.merged:
             delta_w = (self.lora_B @ self.lora_A) * self.scaling
-            self.base_layer.weight.data += delta_w
+            self.base_layer.weight.data += delta_w.to(self.base_layer.weight.dtype)
             self.merged = True
 
     def unmerge(self):
@@ -114,7 +122,7 @@ class SharedLoRALinear(nn.Module):
         """
         if self.r > 0 and self.merged:
             delta_w = (self.lora_B @ self.lora_A) * self.scaling
-            self.base_layer.weight.data -= delta_w
+            self.base_layer.weight.data -= delta_w.to(self.base_layer.weight.dtype)
             self.merged = False
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
@@ -124,7 +132,9 @@ class SharedLoRALinear(nn.Module):
         """
         if self.r > 0 and not self.merged:
             result = self.base_layer(x)
-            lora_out = (self.lora_dropout(x) @ self.lora_A.transpose(0, 1)) @ self.lora_B.transpose(0, 1)
+            s_A = self.lora_A.to(dtype=x.dtype, device=x.device)
+            s_B = self.lora_B.to(dtype=x.dtype, device=x.device)
+            lora_out = (self.lora_dropout(x) @ s_A.transpose(0, 1)) @ s_B.transpose(0, 1)
             result = result + lora_out * self.scaling
             return result
         else:

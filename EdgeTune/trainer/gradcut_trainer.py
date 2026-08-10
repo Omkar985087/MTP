@@ -154,6 +154,24 @@ class GradCutTrainer:
             weight_decay=self.weight_decay,
         )
 
+        print("========================================", flush=True)
+        print("        GRADCUT VERIFICATION            ", flush=True)
+        print("========================================", flush=True)
+        print(f"Total layers:\nL = {len(allocation)}", flush=True)
+        print("\nAllocation:", flush=True)
+        num_dedicated = sum(1 for t in allocation.values() if t == AdapterTier.DEDICATED.value)
+        num_shared = sum(1 for t in allocation.values() if t == AdapterTier.SHARED.value)
+        num_none = sum(1 for t in allocation.values() if t == AdapterTier.NONE.value)
+        print(f"Dedicated = {num_dedicated}", flush=True)
+        print(f"Shared = {num_shared}", flush=True)
+        print(f"None = {num_none}", flush=True)
+        print(f"\nl_cut:\n{self.cut_layer_idx}", flush=True)
+        if self.cut_layer_idx > 0 and self.hooks:
+            print(f"\nHook attached to:\nmodel.layers[{self.cut_layer_idx}]", flush=True)
+        else:
+            print(f"\nHook attached to:\nNone (l_cut = {self.cut_layer_idx})", flush=True)
+        print("========================================", flush=True)
+
     def train_epoch(self, dataloader: DataLoader) -> float:
         """
         Executes one epoch of GradCut fine-tuning.

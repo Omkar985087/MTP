@@ -56,8 +56,10 @@ class LoRALinear(nn.Module):
 
         # LoRA parameters
         if r > 0:
-            self.lora_A = nn.Parameter(torch.zeros(r, self.in_features))
-            self.lora_B = nn.Parameter(torch.zeros(self.out_features, r))
+            dtype = getattr(self.base_layer.weight, "dtype", torch.float32)
+            device = getattr(self.base_layer.weight, "device", None)
+            self.lora_A = nn.Parameter(torch.zeros(r, self.in_features, dtype=dtype, device=device))
+            self.lora_B = nn.Parameter(torch.zeros(self.out_features, r, dtype=dtype, device=device))
             self.reset_parameters()
         else:
             self.register_parameter("lora_A", None)
@@ -83,7 +85,7 @@ class LoRALinear(nn.Module):
         """
         if self.r > 0 and not self.merged:
             delta_w = (self.lora_B @ self.lora_A) * self.scaling
-            self.base_layer.weight.data += delta_w
+            self.base_layer.weight.data += delta_w.to(self.base_layer.weight.dtype)
             self.merged = True
 
     def unmerge(self):
@@ -92,7 +94,7 @@ class LoRALinear(nn.Module):
         """
         if self.r > 0 and self.merged:
             delta_w = (self.lora_B @ self.lora_A) * self.scaling
-            self.base_layer.weight.data -= delta_w
+            self.base_layer.weight.data -= delta_w.to(self.base_layer.weight.dtype)
             self.merged = False
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
@@ -101,7 +103,9 @@ class LoRALinear(nn.Module):
         """
         if self.r > 0 and not self.merged:
             result = self.base_layer(x)
-            lora_out = (self.lora_dropout(x) @ self.lora_A.transpose(0, 1)) @ self.lora_B.transpose(0, 1)
+            l_A = self.lora_A.to(dtype=x.dtype, device=x.device)
+            l_B = self.lora_B.to(dtype=x.dtype, device=x.device)
+            lora_out = (self.lora_dropout(x) @ l_A.transpose(0, 1)) @ l_B.transpose(0, 1)
             result = result + lora_out * self.scaling
             return result
         else:

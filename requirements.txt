@@ -28,3 +28,4 @@ ucimlrepo
 pandas 
 scikit-learn 
 matplotlib
+datasets

@@ -83,8 +83,10 @@ class GatedLoRALinear(nn.Module):
         # [PAPER] Per-layer diagonal gate VECTORS (not dense matrices).
         #   u_l in R^{d_out} -- diagonal entries of U_l
         #   v_l in R^{r}     -- diagonal entries of V_l
-        self.gate_u = nn.Parameter(torch.zeros(self.out_features))
-        self.gate_v = nn.Parameter(torch.zeros(self.r))
+        dtype = getattr(self.base_layer.weight, "dtype", torch.float32)
+        device = getattr(self.base_layer.weight, "device", None)
+        self.gate_u = nn.Parameter(torch.zeros(self.out_features, dtype=dtype, device=device))
+        self.gate_v = nn.Parameter(torch.zeros(self.r, dtype=dtype, device=device))
         self.reset_parameters()
 
         # Flag to enable/disable probe perturbation forward pass
@@ -150,16 +152,22 @@ class GatedLoRALinear(nn.Module):
         if self.probe_enabled and self.r > 0:
             # Retrieve shared adapter matrices for this layer's dimensions
             shared_A, shared_B = self.shared_params.get_or_create_adapter(
-                self.in_features, self.out_features
+                self.in_features, self.out_features, dtype=x.dtype, device=x.device
             )
+            # Ensure dtype and device matching with input tensor x
+            s_A = shared_A.to(dtype=x.dtype, device=x.device)
+            s_B = shared_B.to(dtype=x.dtype, device=x.device)
+            g_v = self.gate_v.to(dtype=x.dtype, device=x.device)
+            g_u = self.gate_u.to(dtype=x.dtype, device=x.device)
+
             # Step 1: Shared down-projection
-            z = x @ shared_A.transpose(0, 1)           # (..., r)
+            z = x @ s_A.transpose(0, 1)                # (..., r)
             # Step 2: Per-layer diagonal gate in r-space
-            z = z * self.gate_v                         # (..., r)
+            z = z * g_v                                 # (..., r)
             # Step 3: Shared up-projection
-            z = z @ shared_B.transpose(0, 1)            # (..., d_out)
+            z = z @ s_B.transpose(0, 1)                # (..., d_out)
             # Step 4: Per-layer diagonal gate in output space
-            z = z * self.gate_u                         # (..., d_out)
+            z = z * g_u                                 # (..., d_out)
             # Step 5: Scale by alpha/r and add to base output
             return base_out + z * self.scaling
         return base_out
