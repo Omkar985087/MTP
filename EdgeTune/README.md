@@ -1,14 +1,70 @@
 # EdgeTune: Efficient On-Device LLM Personalization at the Edge
 
-A faithful PyTorch reproduction of **"EdgeTune: Efficient On-Device LLM Personalization at the Edge"** (Wang et al., SenSys 2026).
+A PyTorch implementation of **"EdgeTune: Efficient On-Device LLM Personalization at the Edge"** (Wang et al., SenSys 2026).
 
 ## Overview
 
 EdgeTune is a framework for memory- and compute-efficient on-device fine-tuning of Large Language Models. It combines three key ideas:
 
-1. **Probe Training**: Lightweight gate matrices (U, V) estimate per-layer parameter sensitivity.
-2. **GradCut**: A three-tier adapter allocation (Dedicated / Shared / None) with gradient cutting at the shallowest adapted layer to eliminate unnecessary backward-pass computation.
-3. **Adaptive Re-tuning**: Monitors parameter drift to decide whether to reuse cached adapters or trigger re-allocation.
+1. **Probe Training (Section 4.1)**: Per-layer diagonal gate vectors ($u_l, v_l$) modulate shared LoRA adapter matrices ($A_s, B_s$) over $N_{probe}$ steps to estimate per-layer parameter sensitivity ($I_l = \|u_l\|_F + \|v_l\|_F$).
+2. **GradCut Engine (Section 5)**: A three-tier adapter allocation (Dedicated / Shared / None) using statistical outlier detection ($I_l > \mu_{I,t} + k\sigma_{I,t}$) for Dedicated adapters, with gradient cutting at the shallowest adapted layer ($l_{cut}$) to eliminate unnecessary backward-pass computation.
+3. **Adaptive Re-tuning (Section 6)**: Monitors cloud base model parameter drift ($\|R_t\|_F = \|\theta_t - \theta_{t-1}\|_F$) to decide whether to reuse cached personalization patches ($\Delta \theta$) or trigger re-allocation ($R_t > K \|\Delta \theta\|_F$).
+
+## Mathematical Formulation
+
+### 1. Standard LoRA Adaptation (Section 3)
+$$W'_l = W_l + \frac{\alpha}{r} B_l A_l$$
+where $W_l \in \mathbb{R}^{d_{out} \times d_{in}}$ is frozen, $A_l \in \mathbb{R}^{r \times d_{in}}$, and $B_l \in \mathbb{R}^{d_{out} \times r}$.
+
+### 2. Probe Shared-LoRA Gating (Section 4.1)
+$$W'_l x = W_l x + \frac{\alpha}{r} \text{diag}(u_l) B_s \text{diag}(v_l) A_s x$$
+where $A_s \in \mathbb{R}^{r \times d_{in}}$ and $B_s \in \mathbb{R}^{d_{out} \times r}$ are shared LoRA matrices across layers, and $u_l \in \mathbb{R}^{d_{out}}$, $v_l \in \mathbb{R}^r$ are per-layer trainable diagonal gate vectors.
+
+### 3. Layer-wise Task Importance (Section 4)
+$$I_l = \|u_l\|_F + \|v_l\|_F = \|u_l\|_2 + \|v_l\|_2$$
+
+### 4. Gradient Cost Proxy (Section 4.2)
+$$C_l = \frac{L - l}{L}$$
+where $l \in [0, L-1]$ is the zero-indexed layer depth.
+
+### 5. Net Benefit Score (Section 5)
+$$S_l = w_I I_l - w_C C_l$$
+
+### 6. Three-Tier Adapter Allocation (Section 5)
+- **Dedicated Adapter**: Assigned to statistical sensitivity outliers per matrix type $t$ where:
+  $$I_l > \mu_{I,t} + k \cdot \sigma_{I,t} \quad \text{with } k \in [1.0, 2.0]$$
+- **Shared Adapter**: Active candidate layers with moderate net score $S_l$.
+- **None**: Inactive candidate layers (frozen base linear layer).
+
+### 7. GradCut Autograd Truncation (Section 5)
+$$l_{cut} = \min_{l} \{l : \text{tier}(l) \in \{\text{DEDICATED}, \text{SHARED}\}\}$$
+Backward autograd graph is severed at layer $l_{cut}$, preventing backward computation for layers $0 \dots l_{cut}-1$.
+
+### 8. Adaptive Model Release Evolution (Section 6)
+$$\|R_t\|_F = \|\theta_t - \theta_{t-1}\|_F$$
+Trigger re-tuning if:
+$$\|R_t\|_F > K \cdot \|\Delta \theta_{t-1}\|_F$$
+otherwise reuse cached personalization patch $\Delta \theta_{t-1}$.
+
+---
+
+## Design & Implementation Classifications
+
+| Component / Choice | Classification | Details & Rationale |
+|---|---|---|
+| Probe Gating Formulation | `[PAPER]` | Diagonal gate vectors $u_l, v_l$ modulating shared LoRA $A_s, B_s$ (Section 4.1). |
+| Task Importance $I_l$ | `[PAPER]` | $I_l = \|u_l\|_F + \|v_l\|_F$ (Section 4). |
+| Gradient Cost $C_l$ | `[PAPER]` | Depth-based proxy $C_l = (L-l)/L$ (Section 4.2). |
+| Net Benefit Score $S_l$ | `[PAPER]` | $S_l = w_I I_l - w_C C_l$ (Section 5). |
+| Dedicated Outlier Selection | `[PAPER]` | $I_l > \mu_{I,t} + k\sigma_{I,t}$ per matrix type $t$ (Section 5). |
+| GradCut Truncation $l_{cut}$ | `[PAPER]` | Severing autograd graph prior to $l_{cut}$ (Section 5). |
+| Model Release Drift $\|R_t\|_F$ | `[PAPER]` | Base model parameter difference $\|\theta_t - \theta_{t-1}\|_F$ (Section 6). |
+| Gate Vector Initialization | `[INFERENCE]` | $u_l = 0, v_l = 1$ ensures $\Delta W = 0$ at init and non-zero probe gradients. |
+| Shared $B_s$ Probe Init | `[INFERENCE]` | Kaiming uniform init for shared $B_s$ ensures non-zero probe gradient signals. |
+| Vector Norm Implementation | `[ENGINEERING]` | Using element-wise vector scaling ($u_l \odot z$) avoids materializing $d \times d$ diagonal matrices. |
+| Multi-Architecture Block Hook | `[ENGINEERING]` | Support for LLaMA, Qwen, GPT, and custom mock transformer block structures. |
+
+---
 
 ## Repository Structure
 
@@ -19,57 +75,22 @@ EdgeTune/
 |-- lora/               # LoRA modules (ordinary, shared, gated)
 |   |-- ordinary_lora.py    # Standard LoRA from scratch
 |   |-- shared_lora.py      # Shared adapter (single A,B across layers)
-|   |-- gated_lora.py       # Probe gate matrices U, V
+|   |-- gated_lora.py       # Probe diagonal gate vectors u, v
 |-- gradcut/            # GradCut engine
-|   |-- importance.py       # I_l = ||U_l||_F + ||V_l||_F
+|   |-- importance.py       # I_l = ||u_l||_F + ||v_l||_F
 |   |-- cost_model.py       # C_l = (L - l) / L
 |   |-- score.py            # S_l = w_I * I_l - w_C * C_l
-|   |-- allocation.py       # Three-tier partitioning
+|   |-- allocation.py       # Three-tier partitioning & outlier detection
 |-- retraining/         # Adaptive re-tuning
-|   |-- adaptive_retuning.py  # R_t, threshold K
+|   |-- adaptive_retuning.py  # ||R_t||_F vs K*||Delta theta||
 |-- trainer/            # Training engines
 |   |-- probe_trainer.py     # Probe phase trainer
 |   |-- gradcut_trainer.py   # GradCut fine-tuning trainer
 |-- utils/              # Metrics and utilities
-|-- configs/            # Hyperparameter configuration
-|-- experiments/        # Experiment outputs
 |-- tests/              # Unit tests for every module
 |-- train.py            # Full EdgeTune training pipeline
 |-- evaluate.py         # Evaluation across 5 baselines
 |-- README.md
-```
-
-## Mathematical Formulation
-
-### LoRA Adaptation
-```
-h = W_0 x + (alpha / r) * B * A * x
-```
-
-### Probe Gate Perturbation
-```
-y = W_0 x + U_l * V_l * x
-```
-
-### Layer-wise Importance
-```
-I_l = ||U_l||_F + ||V_l||_F
-```
-
-### Gradient Cost (depth-based)
-```
-C_l = (L - l) / L
-```
-
-### Net Benefit Score
-```
-S_l = w_I * I_l - w_C * C_l
-```
-
-### Adaptive Re-tuning
-```
-R_t = ||theta_t - theta_{t-1}||_2
-Trigger if: ||R_t|| > K * ||Delta_theta||
 ```
 
 ## Installation
@@ -83,7 +104,7 @@ pip install torch transformers datasets
 ### Training (EdgeTune Pipeline)
 
 ```bash
-# With a real model (requires HuggingFace download)
+# Full EdgeTune training with HuggingFace backbone
 python EdgeTune/train.py \
     --model_name_or_path Qwen/Qwen2.5-0.5B \
     --dataset_name sst2 \
@@ -113,7 +134,7 @@ python EdgeTune/evaluate.py --use_mock_model --dataset_name sst2
 | 1 | Full LoRA | All target modules get dedicated LoRA adapters |
 | 2 | Shared Adapter | All modules share one (A, B) adapter pair |
 | 3 | No Adapter | Frozen base model (zero-shot) |
-| 4 | GradCut (EdgeTune) | Probe -> Score -> Tiered Allocation -> GradCut |
+| 4 | GradCut (EdgeTune) | Probe -> Score -> Outlier Allocation -> GradCut |
 | 5 | Random Allocation | Random Dedicated/Shared/None assignment |
 
 ### Supported Datasets
@@ -123,32 +144,21 @@ python EdgeTune/evaluate.py --use_mock_model --dataset_name sst2
 - **RTE** (GLUE)
 - **SST-2** (GLUE)
 
-### Supported Models
-
-- **TinyLlama-1.1B** (`TinyLlama/TinyLlama-1.1B-Chat-v1.0`)
-- **Qwen2.5-0.5B** (`Qwen/Qwen2.5-0.5B`)
-
-## Running Tests
+## Running Unit Tests
 
 ```bash
-# Set PYTHONPATH to project root
-export PYTHONPATH=/path/to/project
-
-# Individual module tests
-python EdgeTune/tests/test_ordinary_lora.py
-python EdgeTune/tests/test_shared_lora.py
-python EdgeTune/tests/test_gated_lora.py
-python EdgeTune/tests/test_probe_trainer.py
-python EdgeTune/tests/test_importance.py
-python EdgeTune/tests/test_cost_model.py
-python EdgeTune/tests/test_score.py
-python EdgeTune/tests/test_allocation.py
-python EdgeTune/tests/test_gradcut_trainer.py
-python EdgeTune/tests/test_adaptive_retuning.py
-
-# End-to-end tests
-python EdgeTune/tests/test_train_pipeline.py
-python EdgeTune/tests/test_evaluation.py
+python -m EdgeTune.tests.test_ordinary_lora
+python -m EdgeTune.tests.test_shared_lora
+python -m EdgeTune.tests.test_gated_lora
+python -m EdgeTune.tests.test_probe_trainer
+python -m EdgeTune.tests.test_importance
+python -m EdgeTune.tests.test_cost_model
+python -m EdgeTune.tests.test_score
+python -m EdgeTune.tests.test_allocation
+python -m EdgeTune.tests.test_gradcut_trainer
+python -m EdgeTune.tests.test_adaptive_retuning
+python -m EdgeTune.tests.test_train_pipeline
+python -m EdgeTune.tests.test_evaluate
 ```
 
 ## Citation
@@ -165,4 +175,5 @@ python EdgeTune/tests/test_evaluation.py
 
 ## License
 
-This is a research reproduction. Please cite the original paper if you use this code.
+Research reproduction of EdgeTune (Wang et al., SenSys 2026).
+

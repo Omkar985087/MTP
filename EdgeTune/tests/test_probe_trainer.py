@@ -1,11 +1,14 @@
 """
 Test script for Probe Trainer module (Step 4).
+Tests diagonal gate vector training (u_l, v_l) modulating shared LoRA.
 """
 
 import torch
 import torch.nn as nn
 from torch.utils.data import DataLoader, TensorDataset
 from EdgeTune.trainer.probe_trainer import ProbeTrainer
+from EdgeTune.lora.shared_lora import SharedLoRAParameters
+
 
 class MockLLMForSequenceClassification(nn.Module):
     def __init__(self, vocab_size=100, hidden_dim=64, num_classes=2):
@@ -26,6 +29,7 @@ class MockLLMForSequenceClassification(nn.Module):
             loss = nn.functional.cross_entropy(logits, labels)
             return type("Output", (), {"loss": loss, "logits": logits})
         return logits
+
 
 def test_probe_trainer():
     print("Testing ProbeTrainer...")
@@ -48,10 +52,12 @@ def test_probe_trainer():
         device="cpu",
     )
 
-    # Check init status: U should be 0 before probe training
+    # Check init status: gate_u should be 0 before probe training
     for name, gated_layer in trainer.gated_modules.items():
-        assert torch.all(gated_layer.gate_U == 0), f"Gate U in {name} should be zero at init"
-    print("  [OK] Probe initial state verified.")
+        assert torch.all(gated_layer.gate_u == 0), f"Gate u in {name} should be zero at init"
+        assert gated_layer.gate_u.dim() == 1, "Gate u must be a 1D vector"
+        assert gated_layer.gate_v.dim() == 1, "Gate v must be a 1D vector"
+    print("  [OK] Probe initial state verified (1D vectors, u_l=0).")
 
     # Execute probe training for 10 steps
     gate_dict = trainer.train_probe(dataloader, num_probe_steps=10)
@@ -60,15 +66,18 @@ def test_probe_trainer():
     assert "q_proj" in gate_dict and "v_proj" in gate_dict, "Gate dict must contain all target modules"
     print("  [OK] Gate dictionary returned correctly.")
 
-    # Verify U has been updated (is now non-zero)
+    # Verify gate_u has been updated (is now non-zero)
     for layer_id, (u_tensor, v_tensor) in gate_dict.items():
-        assert torch.any(u_tensor != 0), f"Gate U in {layer_id} must be updated after probe training"
-        print(f"  [OK] {layer_id} Gate U updated (max abs val: {u_tensor.abs().max().item():.4f}).")
+        assert u_tensor.dim() == 1, f"Returned u_tensor in {layer_id} must be 1D"
+        assert v_tensor.dim() == 1, f"Returned v_tensor in {layer_id} must be 1D"
+        assert torch.any(u_tensor != 0), f"Gate u in {layer_id} must be updated after probe training"
+        print(f"  [OK] {layer_id} Gate u updated (max abs val: {u_tensor.abs().max().item():.4f}).")
 
     # Verify base weights remained completely frozen
     assert torch.equal(trainer.gated_modules["q_proj"].base_layer.weight, original_base_weight), \
         "Base layer weight must remain strictly unchanged!"
     print("  [OK] Base weight strict invariance check passed.")
+
 
 if __name__ == "__main__":
     test_probe_trainer()

@@ -17,7 +17,8 @@ import copy
 import json
 import os
 import random
-from typing import Dict, Set
+import time
+from typing import Dict, Set, Tuple
 
 import torch
 import torch.nn as nn
@@ -29,7 +30,7 @@ from EdgeTune.gradcut.allocation import (
     allocate_adapter_tiers,
     apply_tier_allocation_to_model,
 )
-from EdgeTune.gradcut.cost_model import estimate_layer_gradient_cost
+from EdgeTune.gradcut.cost_model import estimate_layer_gradient_cost, extract_layer_index
 from EdgeTune.gradcut.importance import compute_layer_importance
 from EdgeTune.gradcut.score import compute_net_benefit_scores
 from EdgeTune.lora.ordinary_lora import LoRALinear, inject_lora_into_model, mark_only_lora_as_trainable
@@ -100,15 +101,14 @@ class _DummyTokenizer:
     vocab_size = 1000
     pad_token = 0
     eos_token = 0
-    def __call__(self, *args, **kwargs):
-        pass
+    def __call__(self, *args, **kwargs): pass
 
 
 def create_model_and_tokenizer(args):
     """
     Creates model and tokenizer. Falls back to mock model if --use_mock_model or download fails.
     """
-    if args.use_mock_model:
+    if getattr(args, "use_mock_model", False):
         return MockLLM(), _DummyTokenizer()
 
     try:
@@ -135,6 +135,20 @@ def get_target_modules(model: nn.Module) -> Set[str]:
     return found if found else {"q_proj", "v_proj"}
 
 
+def get_peak_memory_mb(device: str) -> float:
+    """Returns peak GPU memory allocated in MB if CUDA is available, else 0.0."""
+    if "cuda" in device and torch.cuda.is_available():
+        return torch.cuda.max_memory_allocated() / (1024 * 1024)
+    return 0.0
+
+
+def reset_peak_memory(device: str):
+    """Resets peak memory stats for GPU."""
+    if "cuda" in device and torch.cuda.is_available():
+        torch.cuda.reset_peak_memory_stats()
+
+
+
 # ========================================================================
 #  Fine-Tuning Helper (used by all adapter-based baselines)
 # ========================================================================
@@ -145,18 +159,21 @@ def finetune_model(
     lr: float,
     epochs: int,
     device: str,
-) -> nn.Module:
+) -> Tuple[nn.Module, float]:
     """
     Generic fine-tuning loop over trainable parameters only.
+    Returns (trained_model, fine_tune_time_sec).
     """
     model.to(device)
     model.train()
     trainable_params = [p for p in model.parameters() if p.requires_grad]
     if not trainable_params:
         print("  Warning: no trainable parameters found, skipping fine-tuning.")
-        return model
+        return model, 0.0
+
     optimizer = torch.optim.AdamW(trainable_params, lr=lr, weight_decay=0.01)
 
+    start_t = time.time()
     for epoch in range(1, epochs + 1):
         total_loss, n = 0.0, 0
         for batch in train_loader:
@@ -182,7 +199,9 @@ def finetune_model(
             n += 1
         avg = total_loss / max(1, n)
         print(f"    Epoch [{epoch}/{epochs}] Loss: {avg:.4f}")
-    return model
+
+    ft_time = time.time() - start_t
+    return model, ft_time
 
 
 # ========================================================================
@@ -196,19 +215,22 @@ def run_baseline_full_lora(
     val_loader: DataLoader,
     args,
 ) -> Dict[str, float]:
-    """
-    Baseline 1: Standard LoRA applied to ALL target modules with dedicated adapters.
-    """
     print("\n--- Baseline 1: Full LoRA ---")
+    reset_peak_memory(args.device)
     model = copy.deepcopy(base_model)
     inject_lora_into_model(model, target_modules, r=args.r, lora_alpha=args.lora_alpha)
     mark_only_lora_as_trainable(model)
     trainable = sum(p.numel() for p in model.parameters() if p.requires_grad)
     print(f"  Trainable params: {trainable:,}")
-    model = finetune_model(model, train_loader, lr=args.ft_lr, epochs=args.ft_epochs, device=args.device)
+
+    model, ft_time = finetune_model(model, train_loader, lr=args.ft_lr, epochs=args.ft_epochs, device=args.device)
+    peak_mem = get_peak_memory_mb(args.device)
+
     results = evaluate_model(model, val_loader, device=args.device)
     results["trainable_params"] = trainable
-    print(f"  Results: Acc={results['accuracy']:.4f}, F1={results['f1']:.4f}, Loss={results['loss']:.4f}")
+    results["ft_time_sec"] = ft_time
+    results["peak_memory_mb"] = peak_mem
+    print(f"  Results: Acc={results['accuracy']:.4f}, F1={results['f1']:.4f}, Loss={results['loss']:.4f}, Time={ft_time:.2f}s")
     return results
 
 
@@ -223,15 +245,12 @@ def run_baseline_shared_adapter(
     val_loader: DataLoader,
     args,
 ) -> Dict[str, float]:
-    """
-    Baseline 2: All target modules share one (A_shared, B_shared) adapter pair.
-    """
     print("\n--- Baseline 2: Shared Adapter ---")
+    reset_peak_memory(args.device)
     model = copy.deepcopy(base_model)
     model, shared_params = inject_shared_lora_into_model(
         model, target_modules, r=args.r, lora_alpha=args.lora_alpha,
     )
-    # Freeze all then unfreeze shared params
     for p in model.parameters():
         p.requires_grad = False
     for p in shared_params.parameters():
@@ -239,10 +258,15 @@ def run_baseline_shared_adapter(
 
     trainable = sum(p.numel() for p in shared_params.parameters() if p.requires_grad)
     print(f"  Trainable params: {trainable:,}")
-    model = finetune_model(model, train_loader, lr=args.ft_lr, epochs=args.ft_epochs, device=args.device)
+
+    model, ft_time = finetune_model(model, train_loader, lr=args.ft_lr, epochs=args.ft_epochs, device=args.device)
+    peak_mem = get_peak_memory_mb(args.device)
+
     results = evaluate_model(model, val_loader, device=args.device)
     results["trainable_params"] = trainable
-    print(f"  Results: Acc={results['accuracy']:.4f}, F1={results['f1']:.4f}, Loss={results['loss']:.4f}")
+    results["ft_time_sec"] = ft_time
+    results["peak_memory_mb"] = peak_mem
+    print(f"  Results: Acc={results['accuracy']:.4f}, F1={results['f1']:.4f}, Loss={results['loss']:.4f}, Time={ft_time:.2f}s")
     return results
 
 
@@ -255,15 +279,16 @@ def run_baseline_no_adapter(
     val_loader: DataLoader,
     args,
 ) -> Dict[str, float]:
-    """
-    Baseline 3: Frozen base model, no fine-tuning, zero-shot evaluation.
-    """
     print("\n--- Baseline 3: No Adapter (Zero-Shot) ---")
+    reset_peak_memory(args.device)
     model = copy.deepcopy(base_model)
     for p in model.parameters():
         p.requires_grad = False
+
     results = evaluate_model(model, val_loader, device=args.device)
     results["trainable_params"] = 0
+    results["ft_time_sec"] = 0.0
+    results["peak_memory_mb"] = get_peak_memory_mb(args.device)
     print(f"  Results: Acc={results['accuracy']:.4f}, F1={results['f1']:.4f}, Loss={results['loss']:.4f}")
     return results
 
@@ -279,35 +304,40 @@ def run_baseline_gradcut(
     val_loader: DataLoader,
     args,
 ) -> Dict[str, float]:
-    """
-    Baseline 4: Full EdgeTune GradCut pipeline.
-    Probe -> I_l -> C_l -> S_l -> Tiered Allocation -> GradCut Fine-Tuning.
-    """
     print("\n--- Baseline 4: GradCut (EdgeTune) ---")
+    reset_peak_memory(args.device)
     model = copy.deepcopy(base_model)
 
     # Phase A: Probe Training
     print("  [Probe Phase]")
+    probe_start = time.time()
     probe_trainer = ProbeTrainer(
         model=model,
         target_modules=target_modules,
         probe_rank=args.probe_rank,
         probe_lr=args.probe_lr,
+        lora_alpha=args.lora_alpha,
         device=args.device,
     )
     gate_matrices = probe_trainer.train_probe(train_loader, num_probe_steps=args.probe_steps)
+    probe_time = time.time() - probe_start
 
     # Phase B: Importance, Cost, Score
     importance_scores = compute_layer_importance(gate_matrices, normalize=True)
-    total_layers = max(1, len(set(
-        k.split('.')[2] for k in gate_matrices.keys()
-        if '.layers.' in k or '.h.' in k
-    )))
+    layer_indices = [extract_layer_index(k) for k in gate_matrices.keys()]
+    total_layers = max(1, max(layer_indices) + 1) if layer_indices else 1
     gradient_costs = estimate_layer_gradient_cost(gate_matrices.keys(), total_layers=total_layers, normalize=True)
     net_scores = compute_net_benefit_scores(importance_scores, gradient_costs, w_I=args.w_I, w_C=args.w_C)
 
-    # Phase C: Three-Tier Allocation
-    allocation = allocate_adapter_tiers(net_scores, p_dedicated=args.p_dedicated, p_shared=args.p_shared)
+    # Phase C: Three-Tier Allocation (Section 5)
+    allocation = allocate_adapter_tiers(
+        scores=net_scores,
+        importance_scores=importance_scores,
+        p_dedicated=args.p_dedicated,
+        p_shared=args.p_shared,
+        k=1.5,
+        use_statistical_dedicated=True,
+    )
     ded = sum(1 for v in allocation.values() if v == AdapterTier.DEDICATED.value)
     sha = sum(1 for v in allocation.values() if v == AdapterTier.SHARED.value)
     non = sum(1 for v in allocation.values() if v == AdapterTier.NONE.value)
@@ -319,10 +349,12 @@ def run_baseline_gradcut(
         r_dedicated=args.r,
         r_shared=args.r,
         lora_alpha=args.lora_alpha,
+        shared_params=probe_trainer.shared_params,
     )
 
     # Phase D: GradCut Fine-Tuning
     print("  [GradCut Fine-Tuning]")
+    ft_start = time.time()
     gradcut_trainer = GradCutTrainer(
         model=model,
         shared_params=shared_params,
@@ -334,12 +366,19 @@ def run_baseline_gradcut(
         epoch_loss = gradcut_trainer.train_epoch(train_loader)
         print(f"    Epoch [{epoch}/{args.ft_epochs}] Loss: {epoch_loss:.4f}")
     gradcut_trainer.remove_hooks()
+    ft_time = time.time() - ft_start
 
     trainable = sum(p.numel() for p in model.parameters() if p.requires_grad)
     trainable += sum(p.numel() for p in shared_params.parameters() if p.requires_grad)
+    peak_mem = get_peak_memory_mb(args.device)
+
     results = evaluate_model(model, val_loader, device=args.device)
     results["trainable_params"] = trainable
-    print(f"  Results: Acc={results['accuracy']:.4f}, F1={results['f1']:.4f}, Loss={results['loss']:.4f}")
+    results["probe_time_sec"] = probe_time
+    results["ft_time_sec"] = ft_time
+    results["total_time_sec"] = probe_time + ft_time
+    results["peak_memory_mb"] = peak_mem
+    print(f"  Results: Acc={results['accuracy']:.4f}, F1={results['f1']:.4f}, Loss={results['loss']:.4f}, Total Time={results['total_time_sec']:.2f}s")
     return results
 
 
@@ -354,13 +393,10 @@ def run_baseline_random_allocation(
     val_loader: DataLoader,
     args,
 ) -> Dict[str, float]:
-    """
-    Baseline 5: Random assignment of Dedicated / Shared / None tiers (no probe).
-    """
     print("\n--- Baseline 5: Random Adapter Allocation ---")
+    reset_peak_memory(args.device)
     model = copy.deepcopy(base_model)
 
-    # Identify all candidate linear layers matching target_modules
     candidate_keys = []
     for name, mod in model.named_modules():
         if any(name.endswith(t) for t in target_modules) and isinstance(mod, nn.Linear):
@@ -383,18 +419,23 @@ def run_baseline_random_allocation(
         lora_alpha=args.lora_alpha,
     )
 
-    # Fine-tune only adapted parameters
-    for p in model.parameters():
-        if "lora_" not in getattr(p, "_name", ""):
-            pass  # keep requires_grad as set by allocation
+    # Freeze base model parameters explicitly; leave only allocated adapters trainable
+    for n, p in model.named_parameters():
+        if "lora_" in n or "shared_" in n:
+            p.requires_grad = True
+        else:
+            p.requires_grad = False
 
-    model = finetune_model(model, train_loader, lr=args.ft_lr, epochs=args.ft_epochs, device=args.device)
+    model, ft_time = finetune_model(model, train_loader, lr=args.ft_lr, epochs=args.ft_epochs, device=args.device)
+    peak_mem = get_peak_memory_mb(args.device)
 
     trainable = sum(p.numel() for p in model.parameters() if p.requires_grad)
     trainable += sum(p.numel() for p in shared_params.parameters() if p.requires_grad)
     results = evaluate_model(model, val_loader, device=args.device)
     results["trainable_params"] = trainable
-    print(f"  Results: Acc={results['accuracy']:.4f}, F1={results['f1']:.4f}, Loss={results['loss']:.4f}")
+    results["ft_time_sec"] = ft_time
+    results["peak_memory_mb"] = peak_mem
+    print(f"  Results: Acc={results['accuracy']:.4f}, F1={results['f1']:.4f}, Loss={results['loss']:.4f}, Time={ft_time:.2f}s")
     return results
 
 
@@ -403,15 +444,14 @@ def run_baseline_random_allocation(
 # ========================================================================
 
 def run_evaluation(args):
-    print("=" * 70)
+    print("=" * 80)
     print(f"  EdgeTune Evaluation Suite | Dataset: {args.dataset_name.upper()}")
-    print("=" * 70)
+    print("=" * 80)
 
     torch.manual_seed(args.seed)
     random.seed(args.seed)
     os.makedirs(args.output_dir, exist_ok=True)
 
-    # Load model and dataset
     base_model, tokenizer = create_model_and_tokenizer(args)
     target_modules = get_target_modules(base_model)
     print(f"Target modules: {target_modules}")
@@ -424,7 +464,6 @@ def run_evaluation(args):
         max_val_samples=args.max_val_samples,
     )
 
-    # Run all 5 baselines
     all_results: Dict[str, Dict[str, float]] = {}
 
     all_results["1_full_lora"] = run_baseline_full_lora(
@@ -443,15 +482,14 @@ def run_evaluation(args):
         base_model, target_modules, train_loader, val_loader, args,
     )
 
-    # Print summary table
-    print("\n" + "=" * 70)
-    print(f"{'Baseline':<30} {'Accuracy':>10} {'F1':>10} {'Loss':>10} {'Params':>12}")
-    print("-" * 70)
+    print("\n" + "=" * 80)
+    print(f"{'Baseline':<25} {'Accuracy':>10} {'F1':>10} {'Loss':>10} {'Params':>10} {'Time(s)':>10}")
+    print("-" * 80)
     for name, res in all_results.items():
-        print(f"{name:<30} {res['accuracy']:>10.4f} {res['f1']:>10.4f} {res['loss']:>10.4f} {res['trainable_params']:>12,}")
-    print("=" * 70)
+        t_sec = res.get("total_time_sec", res.get("ft_time_sec", 0.0))
+        print(f"{name:<25} {res['accuracy']:>10.4f} {res['f1']:>10.4f} {res['loss']:>10.4f} {res['trainable_params']:>10,} {t_sec:>10.2f}")
+    print("=" * 80)
 
-    # Save results
     results_path = os.path.join(args.output_dir, "evaluation_results.json")
     with open(results_path, "w") as f:
         json.dump(all_results, f, indent=2)
@@ -461,3 +499,4 @@ def run_evaluation(args):
 if __name__ == "__main__":
     args = parse_eval_args()
     run_evaluation(args)
+

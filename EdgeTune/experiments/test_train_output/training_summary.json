@@ -1,0 +1,17 @@
+{
+  "dataset": "sst2",
+  "eval_accuracy": 0.5,
+  "eval_f1": 0.3333333333333333,
+  "eval_loss": 0.6674225926399231,
+  "total_time_seconds": 10.32584524154663,
+  "allocation": {
+    "layers.3.v_proj": "dedicated",
+    "layers.3.q_proj": "dedicated",
+    "layers.2.q_proj": "shared",
+    "layers.2.v_proj": "shared",
+    "layers.1.q_proj": "shared",
+    "layers.1.v_proj": "shared",
+    "layers.0.q_proj": "none",
+    "layers.0.v_proj": "none"
+  }
+}

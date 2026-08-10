@@ -3,14 +3,16 @@ EdgeTune/trainer/probe_trainer.py
 
 Module implementing Probe Training for EdgeTune.
 Reference: EdgeTune Paper - Section 4 (Probe Training & Importance Estimation).
-Executes a fast probe training loop over N_probe steps to optimize gate matrices (U_l, V_l)
-while keeping base LLM weights frozen.
+Executes a fast probe training loop over N_probe steps to optimize diagonal gate
+vectors (u_l, v_l) modulating shared LoRA parameters while keeping base LLM weights frozen.
 """
 
+import math
 from typing import Dict, List, Optional, Set, Tuple
 
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 from torch.utils.data import DataLoader
 
 from EdgeTune.lora.gated_lora import (
@@ -18,6 +20,7 @@ from EdgeTune.lora.gated_lora import (
     inject_gate_matrices_into_model,
     mark_only_gates_as_trainable,
 )
+from EdgeTune.lora.shared_lora import SharedLoRAParameters
 
 
 class ProbeTrainer:
@@ -31,6 +34,8 @@ class ProbeTrainer:
         target_modules: Set[str],
         probe_rank: int = 8,
         probe_lr: float = 1e-3,
+        lora_alpha: float = 16.0,
+        shared_params: Optional[SharedLoRAParameters] = None,
         weight_decay: float = 0.01,
         device: str = "cpu",
     ):
@@ -38,18 +43,32 @@ class ProbeTrainer:
         self.target_modules = target_modules
         self.probe_rank = probe_rank
         self.probe_lr = probe_lr
+        self.lora_alpha = lora_alpha
         self.weight_decay = weight_decay
         self.device = device
 
-        # Inject gate matrices into model
+        # Create or use existing SharedLoRAParameters container
+        if shared_params is None:
+            self.shared_params = SharedLoRAParameters(r=self.probe_rank, lora_alpha=self.lora_alpha)
+        else:
+            self.shared_params = shared_params
+
+        # Inject probe gate modules referencing shared LoRA parameters
         self.model, self.gated_modules = inject_gate_matrices_into_model(
             self.raw_model,
             target_modules=self.target_modules,
-            probe_rank=self.probe_rank,
+            shared_params=self.shared_params,
         )
+
+        # [PAPER] Ensure shared adapter B_s matrices are initialized with non-zero values
+        # so that probe gradient signals dL/du_l = (alpha/r) * B_s * (v_l * A_s * x) are non-zero.
+        for adapter_container in self.shared_params.shared_adapters.values():
+            if torch.all(adapter_container["lora_B"] == 0):
+                nn.init.kaiming_uniform_(adapter_container["lora_B"], a=math.sqrt(5))
+
         self.model.to(self.device)
 
-        # Freeze base parameters and keep only gate matrices trainable
+        # Freeze base parameters and shared LoRA parameters; unfreeze ONLY gate vectors u_l and v_l
         mark_only_gates_as_trainable(self.model)
 
         # Prepare optimizer for gate parameters only
@@ -73,7 +92,7 @@ class ProbeTrainer:
             num_probe_steps: Total gradient update steps for probing.
             
         Returns:
-            Dictionary mapping layer_id -> (U_l, V_l) trained gate tensors.
+            Dictionary mapping layer_id -> (u_l, v_l) trained 1D gate vector tensors.
         """
         self.model.train()
         step_count = 0
@@ -95,9 +114,8 @@ class ProbeTrainer:
                 if attention_mask is not None:
                     attention_mask = attention_mask.to(self.device)
                 
-                # Check if model returns CausalLMOutput with loss
                 outputs = self.model(input_ids=input_ids, attention_mask=attention_mask, labels=labels)
-                if hasattr(outputs, "loss"):
+                if hasattr(outputs, "loss") and outputs.loss is not None:
                     loss = outputs.loss
                 else:
                     logits = outputs.logits if hasattr(outputs, "logits") else outputs
@@ -106,7 +124,7 @@ class ProbeTrainer:
                 inputs, targets = batch[0].to(self.device), batch[1].to(self.device)
                 outputs = self.model(inputs)
                 logits = outputs.logits if hasattr(outputs, "logits") else outputs
-                loss = nn.functional.cross_entropy(logits.view(-1, logits.size(-1)), targets.view(-1))
+                loss = F.cross_entropy(logits.view(-1, logits.size(-1)), targets.view(-1))
 
             self.optimizer.zero_grad()
             loss.backward()
@@ -118,12 +136,10 @@ class ProbeTrainer:
 
         print("Probe training complete.")
 
-        # Collect trained U_l and V_l gate matrices
+        # Collect trained 1D gate vectors (u_l, v_l) for each gated layer
         gate_matrices: Dict[str, Tuple[torch.Tensor, torch.Tensor]] = {}
         for layer_id, gated_module in self.gated_modules.items():
-            gate_matrices[layer_id] = (
-                gated_module.gate_U.detach().clone(),
-                gated_module.gate_V.detach().clone(),
-            )
+            gate_matrices[layer_id] = gated_module.get_gate_vectors()
 
         return gate_matrices
+

@@ -1,35 +1,55 @@
 """
 EdgeTune/lora/gated_lora.py
 
-Module implementing Gate matrices U and V for probe training.
-Reference: EdgeTune Paper - Section 3 & 4.
-For every transformer matrix W_l, probe gate matrices U_l \in R^{d_{out} \times r} and V_l \in R^{r \times d_{in}}
-are introduced to evaluate parameter sensitivity during probe fine-tuning.
+Module implementing diagonal gate vectors u_l and v_l for probe training.
+Reference: EdgeTune Paper - Section 4.1.
+
+[PAPER] Probe formulation (Section 4.1):
+    W'_l x = W_l x + (alpha/r) * diag(u_l) * B_s * diag(v_l) * A_s * x
+
+where:
+    A_s in R^{r x d_in}   -- shared LoRA down-projection (frozen during probe)
+    B_s in R^{d_out x r}  -- shared LoRA up-projection (frozen during probe)
+    u_l in R^{d_out}      -- per-layer trainable diagonal gate vector
+    v_l in R^{r}           -- per-layer trainable diagonal gate vector
+
+[PAPER] Importance metric (Section 4):
+    I_l = ||u_l||_F + ||v_l||_F
+    (For vectors, ||.||_F = ||.||_2)
+
+[ENGINEERING] Storing u_l and v_l as vectors rather than materializing diagonal
+matrices is mathematically equivalent: diag(u) @ z = u * z (element-wise).
 """
 
-import math
-from typing import Dict, List, Optional, Set, Tuple
+from typing import Dict, Optional, Set, Tuple
 
 import torch
 import torch.nn as nn
 
+from EdgeTune.lora.shared_lora import SharedLoRAParameters
+
 
 class GatedLoRALinear(nn.Module):
     """
-    Gated / Probe Linear layer containing gate matrices U and V.
-    
-    Mathematical Formulation:
-        y = W_0 x + U_l V_l x
-        where W_0 is the frozen base linear layer,
-        U_l \in \mathbb{R}^{d_{out} \times r_p} = 0 at initialization,
-        V_l \in \mathbb{R}^{r_p \times d_{in}} ~ N(0, 1/r_p) or Kaiming uniform.
+    Gated Probe Linear layer with diagonal gate vectors modulating shared LoRA.
+
+    [PAPER] Section 4.1:
+        y = W_0 x + (alpha/r) * diag(u_l) * B_s * diag(v_l) * A_s * x
+
+    Efficient computation (no diagonal matrix materialization):
+        z = x @ A_s^T       -- shared down-projection   (..., d_in) -> (..., r)
+        z = z * v_l          -- per-layer diagonal gate   (element-wise in r-space)
+        z = z @ B_s^T        -- shared up-projection     (..., r) -> (..., d_out)
+        z = z * u_l          -- per-layer diagonal gate   (element-wise in output space)
+        y = W_0(x) + (alpha/r) * z
+
+    Trainable parameters per layer: u_l (d_out,) + v_l (r,) = d_out + r.
     """
 
     def __init__(
         self,
         base_layer: nn.Linear,
-        probe_rank: int = 8,
-        scaling: float = 1.0,
+        shared_params: SharedLoRAParameters,
         layer_id: Optional[str] = None,
     ):
         super().__init__()
@@ -39,18 +59,32 @@ class GatedLoRALinear(nn.Module):
         self.base_layer = base_layer
         self.in_features = base_layer.in_features
         self.out_features = base_layer.out_features
-        self.probe_rank = probe_rank
-        self.scaling = scaling
         self.layer_id = layer_id or "unnamed_layer"
+
+        # Derive rank and scaling from shared LoRA parameters
+        # [PAPER] r and alpha/r come from the shared adapter configuration
+        self.r = shared_params.r
+        self.scaling = shared_params.scaling  # alpha / r
+
+        # Store reference to shared parameters container.
+        # A_s and B_s are accessed through this in the forward pass.
+        # Using object.__setattr__ to avoid registering shared_params as a
+        # child module of every GatedLoRALinear (it is managed externally).
+        object.__setattr__(self, 'shared_params', shared_params)
+
+        # Ensure the shared adapter pair exists for this layer's dimensions
+        shared_params.get_or_create_adapter(self.in_features, self.out_features)
 
         # Freeze base layer weight and bias
         self.base_layer.weight.requires_grad = False
         if self.base_layer.bias is not None:
             self.base_layer.bias.requires_grad = False
 
-        # Gate matrices U and V
-        self.gate_V = nn.Parameter(torch.zeros(probe_rank, self.in_features))
-        self.gate_U = nn.Parameter(torch.zeros(self.out_features, probe_rank))
+        # [PAPER] Per-layer diagonal gate VECTORS (not dense matrices).
+        #   u_l in R^{d_out} -- diagonal entries of U_l
+        #   v_l in R^{r}     -- diagonal entries of V_l
+        self.gate_u = nn.Parameter(torch.zeros(self.out_features))
+        self.gate_v = nn.Parameter(torch.zeros(self.r))
         self.reset_parameters()
 
         # Flag to enable/disable probe perturbation forward pass
@@ -58,55 +92,100 @@ class GatedLoRALinear(nn.Module):
 
     def reset_parameters(self):
         """
-        Initialize gate matrices:
-        V ~ Kaiming Uniform
-        U = 0
-        Guaranteeing U * V = 0 at probe initialization.
+        Initialize gate vectors so that DeltaW = 0 at initialization.
+
+        [INFERENCE] The paper does not specify probe gate initialization.
+        We follow the standard LoRA convention of zeroing one factor:
+            u_l = 0  =>  diag(u_l) * anything = 0  =>  DeltaW = 0
+            v_l = 1  =>  ensures dL/du_l is nonzero at the first gradient step
+                         (as long as A_s and B_s are nonzero), so u_l starts
+                         learning immediately.
         """
-        nn.init.kaiming_uniform_(self.gate_V, a=math.sqrt(5))
-        nn.init.zeros_(self.gate_U)
+        nn.init.zeros_(self.gate_u)
+        nn.init.ones_(self.gate_v)
+
+    def get_gate_vectors(self) -> Tuple[torch.Tensor, torch.Tensor]:
+        """
+        Returns detached copies of the per-layer gate vectors u_l and v_l.
+        Used by probe_trainer to collect trained gates for importance computation.
+        """
+        return self.gate_u.detach().clone(), self.gate_v.detach().clone()
 
     def get_frobenius_norms(self) -> Tuple[torch.Tensor, torch.Tensor]:
         """
-        Returns Frobenius norm of U and V:
-            ||U||_F, ||V||_F
+        Returns Frobenius norm of u_l and v_l.
+
+        [PAPER] For vectors: ||u||_F = ||u||_2 = sqrt(sum(u_i^2)).
+        This is mathematically equivalent to the Frobenius norm of diag(u).
+        Used to compute I_l = ||u_l||_F + ||v_l||_F.
         """
-        norm_u = torch.linalg.norm(self.gate_U, ord='fro')
-        norm_v = torch.linalg.norm(self.gate_V, ord='fro')
+        norm_u = torch.linalg.norm(self.gate_u, ord=2)
+        norm_v = torch.linalg.norm(self.gate_v, ord=2)
         return norm_u, norm_v
+
+    def get_importance(self) -> float:
+        """
+        Returns the layer importance score I_l.
+
+        [PAPER] Section 4: I_l = ||u_l||_F + ||v_l||_F
+        """
+        norm_u, norm_v = self.get_frobenius_norms()
+        return (norm_u + norm_v).item()
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         """
-        Forward pass: y = W_0(x) + scaling * U * V * x
+        Forward pass implementing the probe gated shared-LoRA formulation.
+
+        [PAPER] Section 4.1:
+            y = W_0(x) + (alpha/r) * diag(u_l) * B_s * diag(v_l) * A_s * x
+
+        Efficient element-wise implementation:
+            z = x @ A_s^T         (..., d_in) -> (..., r)
+            z = z * v_l           element-wise gate in r-space
+            z = z @ B_s^T         (..., r) -> (..., d_out)
+            z = z * u_l           element-wise gate in output space
+            y = W_0(x) + scaling * z
         """
         base_out = self.base_layer(x)
-        if self.probe_enabled and self.probe_rank > 0:
-            gate_out = (x @ self.gate_V.transpose(0, 1)) @ self.gate_U.transpose(0, 1)
-            return base_out + gate_out * self.scaling
+        if self.probe_enabled and self.r > 0:
+            # Retrieve shared adapter matrices for this layer's dimensions
+            shared_A, shared_B = self.shared_params.get_or_create_adapter(
+                self.in_features, self.out_features
+            )
+            # Step 1: Shared down-projection
+            z = x @ shared_A.transpose(0, 1)           # (..., r)
+            # Step 2: Per-layer diagonal gate in r-space
+            z = z * self.gate_v                         # (..., r)
+            # Step 3: Shared up-projection
+            z = z @ shared_B.transpose(0, 1)            # (..., d_out)
+            # Step 4: Per-layer diagonal gate in output space
+            z = z * self.gate_u                         # (..., d_out)
+            # Step 5: Scale by alpha/r and add to base output
+            return base_out + z * self.scaling
         return base_out
 
     def extra_repr(self) -> str:
         return (
             f"layer_id={self.layer_id}, in_features={self.in_features}, "
-            f"out_features={self.out_features}, probe_rank={self.probe_rank}"
+            f"out_features={self.out_features}, r={self.r}, "
+            f"gate_u=({self.out_features},), gate_v=({self.r},)"
         )
 
 
 def inject_gate_matrices_into_model(
     model: nn.Module,
     target_modules: Set[str],
-    probe_rank: int = 8,
-    scaling: float = 1.0,
+    shared_params: SharedLoRAParameters,
 ) -> Tuple[nn.Module, Dict[str, GatedLoRALinear]]:
     """
-    Replaces target linear layers in model with GatedLoRALinear containing probe matrices U and V.
-    
+    Replaces target linear layers with GatedLoRALinear containing probe gate
+    vectors that modulate shared LoRA matrices.
+
     Args:
         model: Backbone transformer model.
         target_modules: Module name suffixes to inject gate matrices into.
-        probe_rank: Rank of probe matrices U and V.
-        scaling: Output scaling factor.
-        
+        shared_params: SharedLoRAParameters containing shared A_s, B_s matrices.
+
     Returns:
         Tuple of (model_with_gates, dict_mapping_module_name_to_gated_layer)
     """
@@ -123,8 +202,7 @@ def inject_gate_matrices_into_model(
             if isinstance(target_module, nn.Linear) and not isinstance(target_module, GatedLoRALinear):
                 new_module = GatedLoRALinear(
                     base_layer=target_module,
-                    probe_rank=probe_rank,
-                    scaling=scaling,
+                    shared_params=shared_params,
                     layer_id=key,
                 )
                 setattr(parent, target_name, new_module)
@@ -135,10 +213,13 @@ def inject_gate_matrices_into_model(
 
 def mark_only_gates_as_trainable(model: nn.Module) -> None:
     """
-    Freezes all model parameters and unfreezes only gate matrices gate_U and gate_V.
+    Freezes all model parameters and unfreezes only gate vectors gate_u and gate_v.
+
+    [PAPER] During probe training, only u_l and v_l are trainable.
+    Base model weights W_l and shared LoRA matrices A_s, B_s are frozen.
     """
     for n, p in model.named_parameters():
-        if "gate_U" in n or "gate_V" in n:
+        if "gate_u" in n or "gate_v" in n:
             p.requires_grad = True
         else:
             p.requires_grad = False

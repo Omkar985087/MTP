@@ -4,34 +4,46 @@
     "f1": 0.0,
     "loss": 0.6950536966323853,
     "num_samples": 8,
-    "trainable_params": 4096
+    "trainable_params": 4096,
+    "ft_time_sec": 0.1090395450592041,
+    "peak_memory_mb": 0.0
   },
   "2_shared_adapter": {
     "accuracy": 0.5,
     "f1": 0.0,
     "loss": 0.7078495621681213,
     "num_samples": 8,
-    "trainable_params": 512
+    "trainable_params": 512,
+    "ft_time_sec": 0.045082807540893555,
+    "peak_memory_mb": 0.0
   },
   "3_no_adapter": {
     "accuracy": 0.5,
     "f1": 0.0,
     "loss": 0.7037090957164764,
     "num_samples": 8,
-    "trainable_params": 0
+    "trainable_params": 0,
+    "ft_time_sec": 0.0,
+    "peak_memory_mb": 0.0
   },
   "4_gradcut_edgetune": {
-    "accuracy": 0.5,
-    "f1": 0.0,
-    "loss": 0.7017793357372284,
+    "accuracy": 0.625,
+    "f1": 0.4,
+    "loss": 0.6692414879798889,
     "num_samples": 8,
-    "trainable_params": 2048
+    "trainable_params": 1536,
+    "probe_time_sec": 0.02766561508178711,
+    "ft_time_sec": 0.02793431282043457,
+    "total_time_sec": 0.05559992790222168,
+    "peak_memory_mb": 0.0
   },
   "5_random_allocation": {
     "accuracy": 0.5,
     "f1": 0.0,
-    "loss": 0.6995100378990173,
+    "loss": 0.6979757249355316,
     "num_samples": 8,
-    "trainable_params": 3650
+    "trainable_params": 3584,
+    "ft_time_sec": 0.0193789005279541,
+    "peak_memory_mb": 0.0
   }
 }

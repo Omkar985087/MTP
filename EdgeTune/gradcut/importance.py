@@ -3,9 +3,13 @@ EdgeTune/gradcut/importance.py
 
 Module implementing Layer-wise Importance calculation.
 Reference: EdgeTune Paper - Section 4.
-Computes the parameter sensitivity metric I_l for every candidate transformer weight matrix l:
+
+[PAPER] Section 4 formulation:
     I_l = ||u_l||_F + ||v_l||_F
-where ||.||_F denotes the Frobenius norm of the probe-trained gate matrices U_l and V_l.
+where u_l in R^{d_out} and v_l in R^{r} are the trained per-layer diagonal gate vectors.
+
+Note: For a vector u, ||u||_F = ||u||_2 = sqrt(sum(u_i^2)).
+This is mathematically identical to ||diag(u)||_F.
 """
 
 from typing import Dict, Tuple
@@ -19,13 +23,13 @@ def compute_layer_importance(
     eps: float = 1e-8,
 ) -> Dict[str, float]:
     """
-    Computes the importance score I_l for each layer weight matrix from trained gate tensors (U_l, V_l).
+    Computes the importance score I_l for each layer weight matrix from trained gate vectors (u_l, v_l).
     
     Formula:
-        I_l^{raw} = ||U_l||_F + ||V_l||_F
+        I_l^{raw} = ||u_l||_2 + ||v_l||_2
         
     Args:
-        gate_matrices: Mapping of layer_id -> (U_l, V_l) PyTorch tensors.
+        gate_matrices: Mapping of layer_id -> (u_l, v_l) PyTorch 1D gate vector tensors.
         normalize: If True, min-max normalizes scores to [0, 1] range across all layers.
         eps: Small constant for numerical stability.
         
@@ -38,14 +42,15 @@ def compute_layer_importance(
     raw_scores: Dict[str, float] = {}
 
     for layer_id, (u_tensor, v_tensor) in gate_matrices.items():
-        norm_u = torch.linalg.norm(u_tensor, ord='fro').item()
-        norm_v = torch.linalg.norm(v_tensor, ord='fro').item()
+        # [PAPER] Compute L2 norm (vector Frobenius norm) for gate vectors u_l and v_l
+        norm_u = torch.linalg.norm(u_tensor.detach().flatten(), ord=2).item()
+        norm_v = torch.linalg.norm(v_tensor.detach().flatten(), ord=2).item()
         raw_scores[layer_id] = norm_u + norm_v
 
     if not normalize:
         return raw_scores
 
-    # Min-Max Normalization to [0, 1] range
+    # Min-Max Normalization to [0, 1] range across all candidate layers
     min_val = min(raw_scores.values())
     max_val = max(raw_scores.values())
     denom = max_val - min_val
@@ -59,3 +64,4 @@ def compute_layer_importance(
         normalized_scores[layer_id] = float(norm_score)
 
     return normalized_scores
+

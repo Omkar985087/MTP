@@ -47,6 +47,10 @@ def attach_gradient_cut_hook(model: nn.Module, cut_layer_idx: int) -> List[torch
     Attaches a pre-forward hook to layer at index cut_layer_idx to detach input hidden state tensors,
     truncating autograd graph propagation prior to cut_layer_idx.
     
+    [PAPER] Section 5 (GradCut Fine-Tuning & Memory Reduction):
+        Severing the autograd graph at l_cut prevents backpropagation into layers 0 .. (l_cut - 1),
+        eliminating activation gradient memory retention and backward computation for frozen prefix blocks.
+    
     Args:
         model: Backbone LLM.
         cut_layer_idx: Layer depth index l_cut.
@@ -57,14 +61,30 @@ def attach_gradient_cut_hook(model: nn.Module, cut_layer_idx: int) -> List[torch
     if cut_layer_idx <= 0:
         return []
 
-    # Find the target transformer block at index cut_layer_idx
+    # Find target transformer block module at layer index cut_layer_idx
     target_block = None
+    candidates = []
+
     for name, module in model.named_modules():
-        if f"layers.{cut_layer_idx}" in name or f"h.{cut_layer_idx}" in name:
-            # Check if this module is the main block container
-            if hasattr(module, "self_attn") or hasattr(module, "attention"):
-                target_block = module
-                break
+        # Match common transformer block naming patterns: .layers.N, .h.N, layers.N, h.N, lN
+        if (
+            f".layers.{cut_layer_idx}" in name
+            or f".h.{cut_layer_idx}" in name
+            or name.endswith(f"layers.{cut_layer_idx}")
+            or name.endswith(f"h.{cut_layer_idx}")
+            or name == f"l{cut_layer_idx}"
+            or name.endswith(f".l{cut_layer_idx}")
+        ):
+            candidates.append((name, module))
+
+    if candidates:
+        # Prefer module with self_attn / attention attribute if available, else pick shortest key (container)
+        attn_candidates = [m for n, m in candidates if hasattr(m, "self_attn") or hasattr(m, "attention")]
+        if attn_candidates:
+            target_block = attn_candidates[0]
+        else:
+            candidates.sort(key=lambda x: len(x[0]))
+            target_block = candidates[0][1]
 
     if target_block is None:
         print(f"Warning: Could not find block for cut_layer_idx {cut_layer_idx}. Autograd will rely on requires_grad=False.")
@@ -74,6 +94,7 @@ def attach_gradient_cut_hook(model: nn.Module, cut_layer_idx: int) -> List[torch
         if isinstance(inputs, tuple) and len(inputs) > 0:
             first_input = inputs[0]
             if isinstance(first_input, torch.Tensor) and first_input.requires_grad:
+                # [PAPER] Detach hidden state at cut_layer_idx to sever backward propagation below l_cut
                 detached = first_input.detach().requires_grad_(True)
                 return (detached,) + inputs[1:]
         return inputs
@@ -114,9 +135,15 @@ class GradCutTrainer:
 
         self.model.to(self.device)
 
+        # Ensure shared parameters have requires_grad=True if SHARED tier is active
+        has_shared_tier = any(tier == AdapterTier.SHARED.value for tier in allocation.values())
+        if has_shared_tier:
+            for p in self.shared_params.parameters():
+                p.requires_grad = True
+
         # Collect all trainable parameters (Dedicated adapter parameters + Shared adapter parameters)
         trainable_params = [p for p in self.model.parameters() if p.requires_grad]
-        # Add shared parameters if not already in model.parameters()
+        # Add shared parameters if not already included
         for p in self.shared_params.parameters():
             if p.requires_grad and not any(p is tp for tp in trainable_params):
                 trainable_params.append(p)

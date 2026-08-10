@@ -19,25 +19,37 @@ def load_edgetune_dataset(
     dataset_name: str,
     tokenizer,
     batch_size: int = 8,
-    max_length: int = 128,
+    max_length: Optional[int] = None,
     max_train_samples: Optional[int] = None,
     max_val_samples: Optional[int] = None,
+    allow_synthetic: bool = True,
 ) -> Tuple[DataLoader, DataLoader]:
     """
-    Loads and preprocesses target dataset (BoolQ, MRPC, RTE, SST-2).
+    Loads and preprocesses target benchmark dataset (BoolQ, MRPC, RTE, SST-2).
+    
+    [PAPER] Section 7 (Evaluation Datasets):
+        - BoolQ (SuperGLUE)
+        - MRPC (GLUE)
+        - RTE (GLUE)
+        - SST-2 (GLUE)
     
     Args:
         dataset_name: One of 'boolq', 'mrpc', 'rte', 'sst2'.
         tokenizer: HuggingFace PreTrainedTokenizer.
-        batch_size: Batch size for Dataloader.
-        max_length: Maximum sequence token length.
+        batch_size: Batch size for DataLoader.
+        max_length: Optional maximum sequence token length (default: 256 for BoolQ, 128 for others).
         max_train_samples: Optional cap on train sample count.
         max_val_samples: Optional cap on validation sample count.
+        allow_synthetic: If True, falls back to synthetic dataset when offline/download fails.
         
     Returns:
         Tuple of (train_dataloader, val_dataloader)
     """
     name_clean = dataset_name.lower().replace("-", "")
+
+    # Set dataset-specific max sequence length if not explicitly provided
+    if max_length is None:
+        max_length = 256 if name_clean == "boolq" else 128
 
     try:
         from datasets import load_dataset
@@ -70,12 +82,12 @@ def load_edgetune_dataset(
             else:
                 args = (examples[text_keys[0]],)
             
+            # Note: Avoid return_tensors="pt" inside map(batched=True) function
             result = tokenizer(
                 *args,
                 padding="max_length",
                 truncation=True,
                 max_length=max_length,
-                return_tensors="pt",
             )
             if "label" in examples:
                 result["labels"] = examples["label"]
@@ -92,10 +104,12 @@ def load_edgetune_dataset(
         return train_loader, val_loader
 
     except Exception as e:
-        print(f"Warning: Failed to load dataset '{dataset_name}' from HuggingFace ({e}). Falling back to synthetic dataloader for local execution/testing.")
+        if not allow_synthetic:
+            raise RuntimeError(f"Failed to load real dataset '{dataset_name}' from HuggingFace: {e}")
+
+        print(f"Warning: Could not load dataset '{dataset_name}' from HuggingFace ({e}). Using synthetic dataloader [TEST MODE].")
         vocab_size = getattr(tokenizer, "vocab_size", 1000)
         
-        # Synthetic dataset fallback
         num_train = max_train_samples or 32
         num_val = max_val_samples or 16
 
@@ -115,3 +129,4 @@ def load_edgetune_dataset(
             return DataLoader(dataset_list, batch_size=batch_size, shuffle=is_train)
 
         return make_synthetic_loader(num_train, True), make_synthetic_loader(num_val, False)
+

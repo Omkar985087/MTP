@@ -1,23 +1,25 @@
-"""
+r"""
 EdgeTune/train.py
 
 Main entry point for training the EdgeTune framework.
-Orchestrates the complete 11-step pipeline:
+Orchestrates the complete pipeline:
     1. Base Model & Dataset Loading
-    2. Probe Training (Step 4) -> Gate Matrices U, V
-    3. Layer-wise Importance Calculation (Step 5) -> I_l
-    4. Gradient-Cost Estimation (Step 6) -> C_l
-    5. Net Benefit Score Computation (Step 7) -> S_l = w_I * I_l - w_C * C_l
-    6. Three-Tier Adapter Allocation (Step 8) -> Dedicated, Shared, None
-    7. GradCut Fine-Tuning (Step 9) -> GradCutTrainer
-    8. Adaptive Re-tuning Monitor setup (Step 10)
-    9. Checkpoint saving
+    2. Adaptive Re-tuning Check (Section 6): Evaluate model release drift ||R_t||_F vs K*||\Delta \theta||_F
+    3. Probe Training (Section 4): Optimize diagonal gate vectors u_l, v_l
+    4. Layer-wise Importance Calculation: I_l = ||u_l||_F + ||v_l||_F
+    5. Gradient-Cost Estimation: C_l = (L - l) / L
+    6. Net Benefit Score Computation: S_l = w_I * I_l - w_C * C_l
+    7. Three-Tier Adapter Allocation (Section 5): DEDICATED (statistical outlier), SHARED, NONE
+    8. GradCut Fine-Tuning (Section 5): Autograd graph cutting at cut layer depth l_cut
+    9. Adapter Patch Isolating & Saving: Save lightweight adapter parameters \Delta \theta
+    10. Post-Training Validation Evaluation: Report accuracy, F1, and loss
 """
 
 import argparse
 import json
 import os
-from typing import Dict, Set
+import time
+from typing import Dict, Set, Tuple
 
 import torch
 import torch.nn as nn
@@ -25,28 +27,32 @@ from transformers import AutoModelForSequenceClassification, AutoTokenizer
 
 from EdgeTune.datasets.loader import load_edgetune_dataset
 from EdgeTune.gradcut.allocation import AdapterTier, allocate_adapter_tiers, apply_tier_allocation_to_model
-from EdgeTune.gradcut.cost_model import estimate_layer_gradient_cost
+from EdgeTune.gradcut.cost_model import estimate_layer_gradient_cost, extract_layer_index
 from EdgeTune.gradcut.importance import compute_layer_importance
 from EdgeTune.gradcut.score import compute_net_benefit_scores
-from EdgeTune.retraining.adaptive_retuning import AdaptiveRetuningMonitor
+from EdgeTune.lora.shared_lora import SharedLoRAParameters
+from EdgeTune.retraining.adaptive_retuning import AdaptiveRetuningMonitor, compute_adapter_patch_norm
 from EdgeTune.trainer.gradcut_trainer import GradCutTrainer
 from EdgeTune.trainer.probe_trainer import ProbeTrainer
+from EdgeTune.utils.metrics import evaluate_model
 
 
 def parse_args():
     parser = argparse.ArgumentParser(description="EdgeTune Complete Training Pipeline")
     parser.add_argument("--model_name_or_path", type=str, default="Qwen/Qwen2.5-0.5B", help="Pretrained LLM backbone")
+    parser.add_argument("--prev_model_path", type=str, default=None, help="Path to previous model release checkpoint for drift evaluation")
+    parser.add_argument("--prev_patch_path", type=str, default=None, help="Path to previous adapter patch checkpoint for patch reuse")
     parser.add_argument("--dataset_name", type=str, default="sst2", choices=["boolq", "mrpc", "rte", "sst2"], help="Task dataset")
     parser.add_argument("--probe_steps", type=int, default=30, help="Number of probe training steps")
-    parser.add_argument("--probe_lr", type=float, default=1e-3, help="Learning rate for gate probe matrices U and V")
+    parser.add_argument("--probe_lr", type=float, default=1e-3, help="Learning rate for probe gate vectors u and v")
     parser.add_argument("--probe_rank", type=int, default=4, help="Rank of probe gate matrices")
     parser.add_argument("--ft_epochs", type=int, default=2, help="Number of GradCut fine-tuning epochs")
     parser.add_argument("--ft_lr", type=float, default=5e-4, help="Learning rate for GradCut fine-tuning")
     parser.add_argument("--r_dedicated", type=int, default=8, help="Rank for Dedicated LoRA adapters")
     parser.add_argument("--r_shared", type=int, default=8, help="Rank for Shared LoRA adapters")
     parser.add_argument("--lora_alpha", type=float, default=16.0, help="LoRA scaling alpha")
-    parser.add_argument("--p_dedicated", type=float, default=0.2, help="Proportion of Dedicated adapters (top tier)")
-    parser.add_argument("--p_shared", type=float, default=0.5, help="Proportion of Shared adapters (middle tier)")
+    parser.add_argument("--p_dedicated", type=float, default=0.2, help="Fallback proportion of Dedicated adapters")
+    parser.add_argument("--p_shared", type=float, default=0.5, help="Target proportion of Shared adapters")
     parser.add_argument("--w_I", type=float, default=1.0, help="Weight for importance score I_l")
     parser.add_argument("--w_C", type=float, default=0.5, help="Weight for gradient cost penalty C_l")
     parser.add_argument("--K", type=float, default=1.5, help="Adaptive re-tuning threshold multiplier")
@@ -70,12 +76,38 @@ def get_target_modules_for_model(model: nn.Module) -> Set[str]:
             if name.endswith(target) and isinstance(module, nn.Linear):
                 found_targets.add(target)
     if not found_targets:
-        # Fallback for synthetic/mock models
         found_targets = {"q_proj", "v_proj"}
     return found_targets
 
 
+def save_adapter_patch(
+    model: nn.Module,
+    shared_params: SharedLoRAParameters,
+    output_path: str,
+) -> Dict[str, torch.Tensor]:
+    """
+    Extracts and saves lightweight adapter-only parameters (Delta theta).
+    
+    [PAPER] Section 6: Isolates dedicated LoRA parameters and shared LoRA parameters
+    to allow lightweight patch storage and transmission.
+    """
+    patch_state_dict: Dict[str, torch.Tensor] = {}
+
+    # Extract dedicated LoRA adapter parameters
+    for name, param in model.named_parameters():
+        if "lora_" in name or "shared_" in name:
+            patch_state_dict[f"model.{name}"] = param.detach().cpu()
+
+    # Extract shared parameters container state dict
+    for name, param in shared_params.named_parameters():
+        patch_state_dict[f"shared_params.{name}"] = param.detach().cpu()
+
+    torch.save(patch_state_dict, output_path)
+    return patch_state_dict
+
+
 def run_edgetune_pipeline(args):
+    start_time = time.time()
     print("==================================================================")
     print(f"       EdgeTune Training Pipeline | Dataset: {args.dataset_name.upper()}")
     print("==================================================================")
@@ -109,8 +141,7 @@ def run_edgetune_pipeline(args):
             vocab_size = 1000
             pad_token = 0
             eos_token = 0
-            def __call__(self, *args, **kwargs):
-                pass
+            def __call__(self, *args, **kwargs): pass
         tokenizer = DummyTokenizer()
     else:
         try:
@@ -164,83 +195,146 @@ def run_edgetune_pipeline(args):
         max_val_samples=args.max_val_samples,
     )
 
-    # 3. Step 4: Probe Training Engine
-    print(f"\n[Phase 3 - Step 4] Probe Training ({args.probe_steps} steps)...")
-    probe_trainer = ProbeTrainer(
-        model=model,
-        target_modules=target_modules,
-        probe_rank=args.probe_rank,
-        probe_lr=args.probe_lr,
-        device=args.device,
-    )
-    gate_matrices = probe_trainer.train_probe(train_loader, num_probe_steps=args.probe_steps)
-
-    # 4. Step 5: Importance Calculation I_l
-    print("\n[Phase 4 - Step 5] Computing Layer Importance I_l...")
-    importance_scores = compute_layer_importance(gate_matrices, normalize=True)
-
-    # 5. Step 6: Gradient Cost Estimation C_l
-    print("[Phase 4 - Step 6] Estimating Gradient Cost C_l based on depth...")
-    total_layers = max(1, len(set(k.split('.')[2] for k in gate_matrices.keys() if '.layers.' in k or '.h.' in k)))
-    gradient_costs = estimate_layer_gradient_cost(gate_matrices.keys(), total_layers=total_layers, normalize=True)
-
-    # 6. Step 7: Net Benefit Score S_l
-    print("[Phase 4 - Step 7] Computing Net Benefit Scores S_l = w_I * I_l - w_C * C_l...")
-    net_scores = compute_net_benefit_scores(
-        importance_scores, gradient_costs, w_I=args.w_I, w_C=args.w_C
-    )
-
-    # 7. Step 8: Three-Tier Allocation
-    print("\n[Phase 5 - Step 8] Partitioning Three-Tier Adapter Allocation...")
-    allocation = allocate_adapter_tiers(
-        net_scores, p_dedicated=args.p_dedicated, p_shared=args.p_shared
-    )
-
-    dedicated_count = sum(1 for v in allocation.values() if v == AdapterTier.DEDICATED.value)
-    shared_count = sum(1 for v in allocation.values() if v == AdapterTier.SHARED.value)
-    none_count = sum(1 for v in allocation.values() if v == AdapterTier.NONE.value)
-    print(f"Allocation Summary: {dedicated_count} Dedicated, {shared_count} Shared, {none_count} None.")
-
-    model, shared_params = apply_tier_allocation_to_model(
-        model=probe_trainer.model,
-        allocation=allocation,
-        r_dedicated=args.r_dedicated,
-        r_shared=args.r_shared,
-        lora_alpha=args.lora_alpha,
-    )
-
-    # 8. Step 9: GradCut Fine-Tuning
-    print(f"\n[Phase 6 - Step 9] Executing GradCut Fine-Tuning for {args.ft_epochs} Epochs...")
-    gradcut_trainer = GradCutTrainer(
-        model=model,
-        shared_params=shared_params,
-        allocation=allocation,
-        lr=args.ft_lr,
-        device=args.device,
-    )
-
-    for epoch in range(1, args.ft_epochs + 1):
-        epoch_loss = gradcut_trainer.train_epoch(train_loader)
-        print(f"  Epoch [{epoch}/{args.ft_epochs}] - Fine-tuning Loss: {epoch_loss:.4f}")
-
-    gradcut_trainer.remove_hooks()
-
-    # 9. Step 10: Adaptive Re-tuning Monitor Setup
-    print("\n[Phase 7 - Step 10] Initializing Adaptive Re-tuning Monitor...")
+    # 3. Adaptive Re-tuning Check (Section 6)
     monitor = AdaptiveRetuningMonitor(K=args.K)
-    monitor.update_baseline_delta(model)
-    print(f"  Baseline ||Delta theta||: {monitor.baseline_delta_theta:.4f}")
+    should_retune = True
 
-    # 10. Save Checkpoints & Metadata
-    print(f"\n[Phase 8] Saving Checkpoints to {args.output_dir}...")
-    torch.save(model.state_dict(), os.path.join(args.output_dir, "edgetune_model.pt"))
+    if args.prev_model_path and os.path.exists(args.prev_model_path):
+        print("\n[Phase 3 - Section 6] Evaluating Model Release Parameter Drift ||R_t||_F...")
+        prev_state = torch.load(args.prev_model_path, map_location="cpu")
+        monitor.prev_theta_state = prev_state
+
+        if args.prev_patch_path and os.path.exists(args.prev_patch_path):
+            prev_patch = torch.load(args.prev_patch_path, map_location="cpu")
+            patch_tensors = list(prev_patch.values())
+            if patch_tensors:
+                monitor.baseline_delta_theta = max(1e-6, torch.linalg.norm(torch.cat([t.flatten() for t in patch_tensors]), ord=2).item())
+
+        should_retune, r_t_norm, threshold = monitor.evaluate_model_release_drift(model)
+        print(f"  Model Parameter Drift ||R_t||_F: {r_t_norm:.4f}")
+        print(f"  Re-tuning Threshold (K*||Delta theta||): {threshold:.4f}")
+        if not should_retune:
+            print("  [Decision] Drift <= Threshold. Reusing existing personalization patch (Skipping GradCut re-tuning).")
+        else:
+            print("  [Decision] Drift > Threshold. Triggering full GradCut probe & re-tuning pipeline.")
+
+    if not should_retune and args.prev_patch_path and os.path.exists(args.prev_patch_path):
+        # Patch Reuse Path
+        print("\n[Phase 4] Reusing Existing Adapter Patch...")
+        shared_params = SharedLoRAParameters(r=args.r_shared, lora_alpha=args.lora_alpha)
+        # Load tier allocation if saved
+        tier_alloc_path = os.path.join(os.path.dirname(args.prev_patch_path), "tier_allocation.json")
+        if os.path.exists(tier_alloc_path):
+            with open(tier_alloc_path, "r") as f:
+                allocation = json.load(f)
+        else:
+            allocation = {f"layer_{i}": AdapterTier.SHARED.value for i in range(4)}
+
+        model, shared_params = apply_tier_allocation_to_model(
+            model=model, allocation=allocation, r_dedicated=args.r_dedicated, r_shared=args.r_shared, lora_alpha=args.lora_alpha,
+        )
+        patch_weights = torch.load(args.prev_patch_path, map_location=args.device)
+        model.load_state_dict(patch_weights, strict=False)
+    else:
+        # Full GradCut Re-tuning Path
+        probe_start = time.time()
+        print(f"\n[Phase 4 - Step 4] Probe Training ({args.probe_steps} steps)...")
+        probe_trainer = ProbeTrainer(
+            model=model,
+            target_modules=target_modules,
+            probe_rank=args.probe_rank,
+            probe_lr=args.probe_lr,
+            lora_alpha=args.lora_alpha,
+            device=args.device,
+        )
+        gate_matrices = probe_trainer.train_probe(train_loader, num_probe_steps=args.probe_steps)
+        probe_time = time.time() - probe_start
+
+        # Importance & Gradient Cost
+        print("\n[Phase 5 - Step 5] Computing Layer Importance I_l...")
+        importance_scores = compute_layer_importance(gate_matrices, normalize=True)
+
+        print("[Phase 5 - Step 6] Estimating Gradient Cost C_l based on depth...")
+        layer_indices = [extract_layer_index(k) for k in gate_matrices.keys()]
+        total_layers = max(1, max(layer_indices) + 1) if layer_indices else 1
+        gradient_costs = estimate_layer_gradient_cost(gate_matrices.keys(), total_layers=total_layers, normalize=True)
+
+        print("[Phase 5 - Step 7] Computing Net Benefit Scores S_l = w_I * I_l - w_C * C_l...")
+        net_scores = compute_net_benefit_scores(importance_scores, gradient_costs, w_I=args.w_I, w_C=args.w_C)
+
+        # Three-Tier Statistical Outlier Allocation (Section 5)
+        print("\n[Phase 6 - Step 8] Partitioning Three-Tier Adapter Allocation...")
+        allocation = allocate_adapter_tiers(
+            scores=net_scores,
+            importance_scores=importance_scores,
+            p_dedicated=args.p_dedicated,
+            p_shared=args.p_shared,
+            k=args.K,
+            use_statistical_dedicated=True,
+        )
+
+        dedicated_count = sum(1 for v in allocation.values() if v == AdapterTier.DEDICATED.value)
+        shared_count = sum(1 for v in allocation.values() if v == AdapterTier.SHARED.value)
+        none_count = sum(1 for v in allocation.values() if v == AdapterTier.NONE.value)
+        print(f"Allocation Summary: {dedicated_count} Dedicated, {shared_count} Shared, {none_count} None.")
+
+        model, shared_params = apply_tier_allocation_to_model(
+            model=probe_trainer.model,
+            allocation=allocation,
+            r_dedicated=args.r_dedicated,
+            r_shared=args.r_shared,
+            lora_alpha=args.lora_alpha,
+            shared_params=probe_trainer.shared_params,
+        )
+
+        # GradCut Fine-Tuning (Section 5)
+        ft_start = time.time()
+        print(f"\n[Phase 7 - Step 9] Executing GradCut Fine-Tuning for {args.ft_epochs} Epochs...")
+        gradcut_trainer = GradCutTrainer(
+            model=model,
+            shared_params=shared_params,
+            allocation=allocation,
+            lr=args.ft_lr,
+            device=args.device,
+        )
+
+        for epoch in range(1, args.ft_epochs + 1):
+            epoch_loss = gradcut_trainer.train_epoch(train_loader)
+            print(f"  Epoch [{epoch}/{args.ft_epochs}] - Fine-tuning Loss: {epoch_loss:.4f}")
+
+        gradcut_trainer.remove_hooks()
+        ft_time = time.time() - ft_start
+
+    # Post-Training Validation Evaluation
+    print("\n[Phase 8] Running Validation Evaluation...")
+    eval_results = evaluate_model(model, val_loader, device=args.device)
+    print(f"  Validation Results: Accuracy={eval_results['accuracy']:.4f}, F1={eval_results['f1']:.4f}, Loss={eval_results['loss']:.4f}")
+
+    # Save Checkpoints & Adapter Patch
+    print(f"\n[Phase 9] Saving Checkpoints and Lightweight Adapter Patch to {args.output_dir}...")
+    torch.save(model.state_dict(), os.path.join(args.output_dir, "edgetune_full_model.pt"))
     torch.save(shared_params.state_dict(), os.path.join(args.output_dir, "shared_params.pt"))
+    save_adapter_patch(model, shared_params, os.path.join(args.output_dir, "adapter_patch.pt"))
+
     with open(os.path.join(args.output_dir, "tier_allocation.json"), "w") as f:
         json.dump(allocation, f, indent=2)
 
-    print("\nEdgeTune Complete Training Pipeline Executed Successfully!")
+    total_time = time.time() - start_time
+    summary = {
+        "dataset": args.dataset_name,
+        "eval_accuracy": eval_results["accuracy"],
+        "eval_f1": eval_results["f1"],
+        "eval_loss": eval_results["loss"],
+        "total_time_seconds": total_time,
+        "allocation": allocation,
+    }
+    with open(os.path.join(args.output_dir, "training_summary.json"), "w") as f:
+        json.dump(summary, f, indent=2)
+
+    print(f"\nEdgeTune Pipeline Completed in {total_time:.2f}s!")
 
 
 if __name__ == "__main__":
     args = parse_args()
     run_edgetune_pipeline(args)
+
