@@ -93,8 +93,8 @@ def attach_gradient_cut_hook(model: nn.Module, cut_layer_idx: int) -> List[torch
     def detach_hook(module, inputs):
         if isinstance(inputs, tuple) and len(inputs) > 0:
             first_input = inputs[0]
-            if isinstance(first_input, torch.Tensor) and first_input.requires_grad:
-                # [PAPER] Detach hidden state at cut_layer_idx to sever backward propagation below l_cut
+            if isinstance(first_input, torch.Tensor):
+                # [PAPER] Section 5: Detach hidden state tensor at cut_layer_idx to sever autograd backward DAG below l_cut
                 detached = first_input.detach().requires_grad_(True)
                 return (detached,) + inputs[1:]
         return inputs
